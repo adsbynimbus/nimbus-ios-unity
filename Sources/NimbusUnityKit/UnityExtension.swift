@@ -18,6 +18,17 @@ import UnityAds
 ///   - Disable rendering with `UnityExtension.disable()`.
 ///   - Re-enable rendering with `UnityExtension.enable()`.
 public struct UnityExtension: NimbusRequestExtension, NimbusRenderExtension {
+    
+    nonisolated static let version = "4.1.0"
+    
+    static var mediation: UADSMediationInfo {
+        UADSMediationInfo(
+            name: Nimbus.sdkName,
+            version: Nimbus.version,
+            adapterVersion: UnityExtension.version
+        )
+    }
+    
     @_documentation(visibility: internal)
     public var interceptor: any NimbusRequest.Interceptor
     
@@ -53,38 +64,31 @@ public struct UnityExtension: NimbusRequestExtension, NimbusRenderExtension {
     
     @_documentation(visibility: internal)
     public func coppaDidChange(coppa: Bool) {
-        UnityRequestBridge.set(coppa: coppa)
+        UnityAds.setNonBehavioral(coppa)
     }
     
     private static func initializeUnityAds(gameId: String) async {
-        UnityExtension.configureMetadata()
+        let testMode = await Nimbus.configuration.testMode
+        
+        let builder = UADSInitializationConfigurationBuilder(gameId: gameId)
+            .with(mediationInfo: Self.mediation)
+            .with(testMode: testMode)
         
         #if DEBUG
-        UnityAds.setDebugMode(true)
+        _ = builder.with(logLevel: .debug)
+        #else
+        _ = builder.with(logLevel: .error)
         #endif
         
-        let testMode = await Nimbus.configuration.testMode
-        var delegate: UnityInitDelegateWrapper?
-        
         await withCheckedContinuation { continuation in
-            delegate = UnityInitDelegateWrapper(continuation: continuation)
-            UnityAds.initialize(gameId, testMode: testMode, initializationDelegate: delegate)
+            UnityAds.initialize(builder.build()) { error in
+                if let error {
+                    Nimbus.Log.lifecycle.error("Unity Ads SDK initialization failed: \(error.message)")
+                } else {
+                    Nimbus.Log.lifecycle.debug("Unity Ads SDK initialization completed")
+                }
+                continuation.resume()
+            }
         }
-    }
-    
-    /// Configures Unity Ads metadata required for header-bidding flows.
-    ///
-    /// Call this method **only if your app initializes Unity Ads directly** (that is, you call
-    /// ``UnityAds.initialize(_:testMode:initializationDelegate:)`` yourself).
-    ///
-    /// If you pass a `gameId` to ``UnityExtension(gameId:)``, Nimbus will initialize Unity Ads for you
-    /// and apply this configuration automatically.
-    ///
-    /// - Important: Call this method *before* initializing Unity Ads. If you call it after initialization,
-    ///   Unity Ads may ignore the setting for the current session.
-    static func configureMetadata() {
-        let metadata = UADSMetaData(category: "headerbidding")
-        metadata?.setRaw("mode", value: "enabled")
-        metadata?.commit()
     }
 }

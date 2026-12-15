@@ -2,9 +2,37 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: write
+
 jobs:
-  refresh-collection:
+  # If the extension declares `static let version` in Sources/<Kit>/<Name>Extension.swift, the release tag
+  # must match it. A mismatched release is deleted along with its tag right away, before anyone resolves it.
+  validate:
     if: ${{ startsWith(github.repository, 'adsbynimbus/nimbus-ios-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Tag must match adapter version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION=$(sed -nE 's/.*static let version = "([^"]+)".*/\1/p' Sources/*/*Extension.swift 2>/dev/null | head -1 || true)
+          if [ -z "$VERSION" ]; then
+            echo "No adapter version in this extension, nothing to check."
+          elif [ "$TAG" != "$VERSION" ]; then
+            gh release delete "$TAG" --cleanup-tag --yes -R "$GITHUB_REPOSITORY"
+            echo "::error::Tag $TAG doesn't match the adapter version $VERSION, so the release and tag were deleted. Fix the version or the tag and publish again."
+            exit 1
+          fi
+
+  refresh-collection:
+    needs: validate
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:

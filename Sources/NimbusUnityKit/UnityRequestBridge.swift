@@ -9,30 +9,23 @@ import Foundation
 import UnityAds
 
 protocol UnityRequestBridgeType: Sendable {
-    var isSupported: Bool { get }
     var isInitialized: Bool { get }
-    @concurrent func token(for format: UnityAdsAdFormat) async -> String?
+    @concurrent func token(for format: UADSAdFormat) async -> String?
 }
 
 final class UnityRequestBridge: UnityRequestBridgeType {
-    var isSupported: Bool {
-        UnityAds.isSupported()
-    }
     
     var isInitialized: Bool {
         UnityAds.isInitialized()
     }
     
-    @inlinable
-    static func set(coppa: Bool) {
-        let metadata = UADSMetaData()
-        metadata.setRaw("user.nonbehavioral", value: coppa)
-        metadata.commit()
-    }
-    
-    func token(for format: UnityAdsAdFormat) async -> String? {
+    func token(for format: UADSAdFormat) async -> String? {
         await withCheckedContinuation { continuation in
-            UnityAds.getToken(with: .init(adFormat: format)) { token in
+            let config = UADSTokenConfigurationBuilder(adFormat: format)
+                .with(mediationInfo: UnityExtension.mediation)
+                .build()
+            
+            UnityAds.getToken(config) { token in
                 continuation.resume(returning: token)
             }
         }

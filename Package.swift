@@ -11,7 +11,7 @@ var package = Package(
            targets: ["NimbusUnityKit"])
     ],
     dependencies: [
-        .package(url: "https://github.com/Unity-Technologies/Unity-Ads-Swift-Package", from: "4.17.0"),
+        .package(url: "https://github.com/Unity-Technologies/Unity-Ads-Swift-Package", from: "4.19.0"),
     ],
     targets: [
         .target(

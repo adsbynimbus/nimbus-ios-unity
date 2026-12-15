@@ -11,11 +11,14 @@ import UnityAds
 
 // Internal: Do NOT implement delegate conformance as separate extensions as the methods will not be found in runtime when built as a static library
 final class UnityAdController: AdController,
-                               @MainActor UADSBannerViewDelegate,
-                               @MainActor UnityAdsLoadDelegate,
-                               @MainActor UnityAdsShowDelegate {
+                               @MainActor UADSBannerAdDelegate,
+                               @MainActor UADSRewardedShowDelegate {
     
-    private let adObjectId = UUID().uuidString
+    var bannerAd: UADSBannerAd?
+    var interstitialAd: UADSInterstitialAd?
+    var rewardedAd: UADSRewardedAd?
+    
+    private lazy var interstitialShowDelegate = UnityInterstitialShowDelegate(adController: self)
     
     override class func setup(
         response: NimbusResponse,
@@ -55,24 +58,65 @@ final class UnityAdController: AdController,
             return
         }
         
-        guard let loadOptions = UADSLoadOptions() else {
-            sendNimbusError(.unity(stage: .render, detail: "UADSLoadOptions couldn't initialize"))
-            return
-        }
-        
-        loadOptions.adMarkup = response.bid.adm
-        loadOptions.objectId = adObjectId
-        
         switch adRenderType {
-        case .banner:            
-            let banner = UADSBannerView(placementId: placementId, size: response.bid.size)
-            banner.delegate = self
+        case .banner:
+            let config = UADSBannerLoadConfigurationBuilder(
+                placementId: placementId,
+                bannerSize: response.bid.size,
+                delegate: self
+            )
+            .with(adMarkup: response.bid.adm)
+            .with(mediationInfo: UnityExtension.mediation)
+            .with(mediationAdUnitId: response.id)
+            .build()
             
-            adView.addSubview(banner)
+            UADSBannerAd.load(config) { [weak self] banner, error in
+                guard let banner, error == nil else {
+                    let errorMessage = error?.message ?? "unknown"
+                    self?.sendNimbusError(.unity(stage: .render, detail: errorMessage))
+                    return
+                }
+                
+                self?.bannerAd = banner
+                self?.onUnityAdLoad()
+            }
+        case .interstitial:
+            let config = UADSLoadConfigurationBuilder(placementId: placementId)
+                .with(adMarkup: response.bid.adm)
+                .with(mediationInfo: UnityExtension.mediation)
+                .with(mediationAdUnitId: response.id)
+                .build()
             
-            banner.load(with: loadOptions)
-        case .interstitial, .rewarded:
-            UnityAds.load(placementId, options: loadOptions, loadDelegate: self)
+            UADSInterstitialAd.load(config) { [weak self] interstitial, error in
+                guard let interstitial, error == nil else {
+                    let errorMessage = error?.message ?? "unknown"
+                    self?.sendNimbusError(.unity(stage: .render, detail: errorMessage))
+                    return
+                }
+                
+                self?.interstitialAd = interstitial
+                interstitial.onAdExpired = { [ weak self] _ in self?.interstitialAd = nil }
+                self?.onUnityAdLoad()
+            }
+        case .rewarded:
+            let config = UADSLoadConfigurationBuilder(placementId: placementId)
+                .with(adMarkup: response.bid.adm)
+                .with(mediationInfo: UnityExtension.mediation)
+                .with(mediationAdUnitId: response.id)
+                .build()
+            
+            UADSRewardedAd.load(config) { [weak self] rewarded, error in
+                guard let rewarded, error == nil else {
+                    let errorMessage = error?.message ?? "unknown"
+                    self?.sendNimbusError(.unity(stage: .render, detail: errorMessage))
+                    return
+                }
+                
+                self?.rewardedAd = rewarded
+                rewarded.onAdExpired = { [ weak self] _ in self?.rewardedAd = nil }
+                self?.onUnityAdLoad()
+            }
+            
         default:
             sendNimbusError(.unity(reason: .unsupported, stage: .render, detail: "adRenderType: \(adRenderType.rawValue)"))
         }
@@ -83,23 +127,25 @@ final class UnityAdController: AdController,
         
         adState = .resumed
         
-        switch adRenderType {
-        case .banner: break // no-op, already presented as part of load()
-        case .interstitial, .rewarded:
-            guard let showOptions = UADSShowOptions() else {
-                sendNimbusError(.unity(stage: .render, detail: "UADSShowOptions couldn't initialize"))
-                return
-            }
+        if let bannerAd {
+            // Unity's banner view positions itself with Auto Layout at its superview's top-left,
+            // which the creative scaler skips. A frame-based wrapper sized to the banner takes the scaling instead.
+            let wrapper = UIView(frame: CGRect(origin: .zero, size: response.bid.size))
+            wrapper.addSubview(bannerAd.view)
+            adView.addSubview(wrapper)
+        } else if let interstitialAd, let adPresentingViewController {
+            let config = UADSShowConfigurationBuilder()
+                .with(viewController: adPresentingViewController)
+                .build()
             
-            guard let placementId = response.bid.ext?.omp?.buyerPlacementId,
-                  let adPresentingViewController else {
-                sendNimbusError(.unity(reason: .invalidState, stage: .render, detail: "Placement id: \(response.bid.ext?.omp?.buyerPlacementId, default: "nil"), adPresentingViewController: \(adPresentingViewController, default: "nil")"))
-                return
-            }
+            interstitialAd.show(config, delegate: interstitialShowDelegate)
+        } else if let rewardedAd, let adPresentingViewController {
+            let config = UADSShowConfigurationBuilder()
+                .with(viewController: adPresentingViewController)
+                .build()
             
-            showOptions.objectId = adObjectId
-            UnityAds.show(adPresentingViewController, placementId: placementId, options: showOptions, showDelegate: self)
-        default:
+            rewardedAd.show(config, delegate: self)
+        } else {
             sendNimbusError(.unity(reason: .invalidState, stage: .render, detail: "Ad \(adRenderType) is invalid and could not be presented."))
         }
     }
@@ -111,89 +157,106 @@ final class UnityAdController: AdController,
         presentIfNeeded()
     }
     
-    private func onUnityAdShow() {
+    func onUnityAdShow() {
         sendNimbusEvent(.impression)
     }
     
-    private func onUnityAdClick() {
+    func onUnityAdClick() {
         sendNimbusEvent(.clicked)
     }
     
-    // MARK: - AdController
-    
-    override func onStart() {        
-        if adState == .ready {
-            presentIfNeeded()
-        }
+    func onUnityAdShowFail(error: any UnityAdsError) {
+        sendNimbusError(.unity(stage: .render, detail: error.message))
     }
     
-    // MARK: - Banner Delegate
-    
-    func bannerViewDidLoad(_ bannerView: UADSBannerView!) {
-        onUnityAdLoad()
-    }
-    
-    func bannerViewDidError(_ bannerView: UADSBannerView!, error: UADSBannerError!) {
-        sendNimbusError(.unity(stage: .render, detail: error.localizedDescription))
-    }
-    
-    func bannerViewDidShow(_ bannerView: UADSBannerView!) {
-        onUnityAdShow()
-    }
-    
-    func bannerViewDidClick(_ bannerView: UADSBannerView!) {
-        onUnityAdClick()
-    }
-    
-    // MARK: - Interstitial/Rewarded Delegate
-    
-    func unityAdsAdLoaded(_ placementId: String) {
-        onUnityAdLoad()
-    }
-    
-    func unityAdsAdFailed(
-        toLoad placementId: String,
-        withError error: UnityAdsLoadError,
-        withMessage message: String
-    ) {
-        sendNimbusError(.unity(stage: .render, detail: message))
-    }
-    
-    func unityAdsShowComplete(
-        _ placementId: String,
-        withFinish state: UnityAdsShowCompletionState
-    ) {
-        switch state {
-        case .showCompletionStateSkipped:
-            sendNimbusEvent(.skipped)
-        case .showCompletionStateCompleted where adRenderType == .rewarded:
-            sendNimbusEvent(.rewardEarned)
-        default:
-            break
+    /// Unity calls this when the fullscreen ad closes, whether it was skipped or watched to the end.
+    func onUnityAdShowComplete(finishState: UADSShowFinishState) {
+        switch finishState {
+        case .skipped: sendNimbusEvent(.skipped)
+        case .completed: sendNimbusEvent(.completed)
+        @unknown default: break
         }
         
         destroy()
     }
     
-    func unityAdsShowFailed(
-        _ placementId: String,
-        withError error: UnityAdsShowError,
-        withMessage message: String
-    ) {
-        // Unity seems to throw this error after showing an ad. This is NOT a hard failure
-        // so skip sending a Nimbus error for this case
-        if error == UnityAdsShowError.showErrorAlreadyShowing {
-            Nimbus.Log.ad.debug("UnityAds failed to show: \(message) - error: \(error.rawValue), continuing...")
-        } else {
-            sendNimbusError(.unity(stage: .render, detail: message))
+    // MARK: - AdController
+    
+    override func onStart() {
+        if adState == .ready {
+            presentIfNeeded()
         }
     }
     
-    func unityAdsShowStart(_ placementId: String) {
+    override func onDestroy() {
+        bannerAd = nil
+        interstitialAd = nil
+        rewardedAd = nil
+    }
+    
+    // MARK: - Banner Delegate
+    
+    func bannerImpression(_ banner: UADSBannerAd) {
         onUnityAdShow()
     }
     
-    func unityAdsShowClick(_ placementId: String) {
+    func bannerDidClick(_ banner: UADSBannerAd) {
         onUnityAdClick()
+    }
+    
+    func bannerDidFailShow(_ banner: UADSBannerAd, error: any UnityAdsError) {
+        sendNimbusError(.unity(stage: .render, detail: error.message))
+    }
+    
+    // MARK: - Rewarded Show Delegate
+    
+    func showDidStart(_ unityAd: UADSRewardedAd) {
+        onUnityAdShow()
+    }
+    
+    func showDidClick(_ unityAd: UADSRewardedAd) {
+        onUnityAdClick()
+    }
+    
+    func showDidFail(_ unityAd: UADSRewardedAd, error: any UnityAdsError) {
+        onUnityAdShowFail(error: error)
+    }
+    
+    func showDidComplete(_ unityAd: UADSRewardedAd, with finishState: UADSShowFinishState) {
+        onUnityAdShowComplete(finishState: finishState)
+    }
+    
+    func showDidReceiveReward(_ unityAd: UADSRewardedAd) {
+        sendNimbusEvent(.rewardEarned)
+    }
+}
+
+// Unity's interstitial and rewarded show delegates declare the same Objective-C selectors
+// (showDidStart:, showDidClick:, showDidComplete:with:, showDidFail:error:) with different
+// parameter types, so one class can't conform to both. The controller handles rewarded itself;
+// interstitial callbacks go through this forwarder.
+
+@MainActor
+final class UnityInterstitialShowDelegate: NSObject, @MainActor UADSInterstitialShowDelegate {
+    private weak var adController: UnityAdController?
+    
+    init(adController: UnityAdController) {
+        self.adController = adController
+    }
+    
+    func showDidStart(_ unityAd: UADSInterstitialAd) {
+        adController?.onUnityAdShow()
+    }
+    
+    func showDidClick(_ unityAd: UADSInterstitialAd) {
+        adController?.onUnityAdClick()
+    }
+    
+    func showDidFail(_ unityAd: UADSInterstitialAd, error: any UnityAdsError) {
+        adController?.onUnityAdShowFail(error: error)
+    }
+    
+    func showDidComplete(_ unityAd: UADSInterstitialAd, with finishState: UADSShowFinishState) {
+        adController?.onUnityAdShowComplete(finishState: finishState)
     }
 }

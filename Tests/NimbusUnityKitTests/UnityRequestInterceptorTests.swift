@@ -43,20 +43,6 @@ import Testing
         }
     }
     
-    @Test func throwsWhenUnityIsNotSupported() async throws {
-        bridge._isSupported = false
-        let ad = await Nimbus.rewardedAd(position: "test")
-        
-        let error = await #expect(throws: NimbusError.self) {
-            let info = try await NimbusRequest(from: ad.adRequest!.request)
-            _ = try await interceptor.modifyRequest(request: info)
-        }
-        #expect(error!.domain == .unity)
-        #expect(error?.reason == .unsupported)
-        #expect(error?.stage == .request)
-        #expect(error?.detail == "This device is not supported")
-    }
-    
     @Test func throwsWhenUnityTokenIsNotAvailable() async throws {
         bridge._token = nil
         let ad = await Nimbus.rewardedAd(position: "test")
